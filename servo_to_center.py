@@ -12,38 +12,60 @@ YZ_ZOOM   = 1.0        # side detection was tested at 1x
 ARM_IPS   = {1: "192.168.0.3", 2: "192.168.0.4", 3: "192.168.0.5"}   # --arm N, same numbering as the GUI
 ARM_ROLES = {1: "extruder", 2: "light pipe", 3: "pick-and-place"}
 
-GAIN         = 3.0     # 1/s — XY speed = GAIN x remaining distance (from the calibrated bottom-cam Jacobian)
 DEAD_BAND    = 5       # px — XY done within this radius of the bottom-cam crosshair
 Z_DEAD_BAND  = 1.5     # px — Z done when the shaft bottom is within this many rows of the side-cam center line
-Z_SETTLE     = 8       # frames the bottom must stay inside Z_DEAD_BAND (robot stopped) before Z counts as aligned
-Z_GAIN       = 3e-5    # m/s per px of side-cam row error (100 px -> 3 mm/s). Only up/down is needed, no calibration
-Z_MAX_SPEED  = 0.003   # m/s. No minimum: speed shrinks with the error, so it eases onto the line, no overshoot
-SIDE_FLIPPED = False   # True if the side cam is upside down (tip goes DOWN on screen when the arm goes up)
-MAX_SPEED    = 0.020   # m/s (20 mm/s) — XY servo cap and manual jog speed
-ACCEL        = 0.5     # m/s²
-STEP_TIME    = 0.10    # s per speedL command
-CAL_DIST     = 0.0005  # m per calibration jog (0.5 mm); each snapshot is a median of CAL_FRAMES detections
-CAL_FRAMES   = 5       # so the few-px side-cam shift isn't swamped by single-frame noise
-TRAVEL_LIMIT = 0.010   # m — z/SPACE stop if the TCP moves further than this from where they started
+# z and SPACE servo in steps: move, stop, wait SETTLE_TIME, measure on MEASURE_FRAMES still frames, repeat.
+# Frames grabbed while the arm moves are blurred and late; acting on them overshot the needle out of view.
+STEP_GAIN    = 0.7     # fraction of the measured distance to center taken per step (<1, so a scale error can't overshoot)
+MAX_STEP     = 0.0005  # m — largest XY servo step
+Z_MAX_STEP   = 0.001   # m — largest Z servo step
+Z_PROBE      = 0.00025 # m — first Z step; measures the side cam's px/mm and which way is up
+SETTLE_TIME  = 0.4     # s after each move before measuring: the needle stops shaking and the stream catches up
+MEASURE_FRAMES = 3     # detections per measurement (median)
+MAX_STEPS    = 30      # per z / SPACE press
+STEP_SPEED   = 0.005   # m/s — moveL speed for servo and calibration moves
+STEP_ACCEL   = 0.05    # m/s² — gentle, so the needle doesn't wobble
+JOG_STEP     = 0.001   # m per WASD / r/f press
+JOG_SPEED    = 0.010   # m/s
+CAL_DIST     = 0.0005  # m per calibration move (0.5 mm); each snapshot is a median of CAL_FRAMES detections
+CAL_FRAMES   = 5
+EDGE_MARGIN  = 40      # px — during calibration, a bore this close to the frame edge counts as out of view
+TRAVEL_LIMIT = 0.010   # m — z/SPACE stop instead of moving further than this from where they started
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def z_velocity(e_side):
-    """Step 1 (z key): robot Z only, from the side cam's row error. Up/down is known, so no calibration.
-    e_side: (cols, rows) from the shaft bottom to the side-cam crosshair; rows > 0 means the tip is above center."""
-    ev = e_side[1]
-    speed = min(Z_GAIN * abs(ev), Z_MAX_SPEED)
-    down = (ev > 0) != SIDE_FLIPPED
-    return [0.0, 0.0, -speed if down else speed, 0.0, 0.0, 0.0]
+def z_step(e_row, z_k):
+    """Step 1 (z key): one robot Z move from the side cam's row error (> 0 means the tip is above center).
+    z_k = px of row error per m of robot Z, learned from the moves. Unknown -> a Z_PROBE step that assumes the camera
+    is upright; the probe measures z_k and its sign, so an upside-down camera only costs that one step."""
+    if z_k is None:
+        return [0.0, 0.0, -float(np.sign(e_row)) * Z_PROBE]
+    return [0.0, 0.0, float(np.clip(-STEP_GAIN * e_row / z_k, -Z_MAX_STEP, Z_MAX_STEP))]
 
 
-def xy_velocity(e_xy, cal):
-    """Step 3 (SPACE): robot X/Y only, from the bottom cam through the calibrated Jacobian. Z and rotation stay put."""
-    v = GAIN * (cal["xy_inv"] @ np.asarray(e_xy, dtype=float))
-    n = float(np.linalg.norm(v))
-    if n > MAX_SPEED:
-        v *= MAX_SPEED / n
-    return [float(v[0]), float(v[1]), 0.0, 0.0, 0.0, 0.0]
+def xy_step(e_xy, cal):
+    """Step 3 (SPACE): one robot X/Y move through the calibrated Jacobian, STEP_GAIN of the way to the crosshair and
+    at most MAX_STEP. Z and rotation stay put."""
+    d = STEP_GAIN * (cal["xy_inv"] @ np.asarray(e_xy, dtype=float))
+    n = float(np.linalg.norm(d))
+    if n > MAX_STEP:
+        d *= MAX_STEP / n
+    return [float(d[0]), float(d[1]), 0.0]
+
+
+def move_by(ctrl, recv, d, speed=STEP_SPEED):
+    """Translate the TCP by d = (dx, dy, dz) m in base axes; returns once the arm has stopped (blocking moveL,
+    orientation unchanged). Not speedL: ur_rtde keeps a speedL running until the next speed command, so a timed
+    speedL jog doesn't stop when its time is up."""
+    p = list(recv.getActualTCPPose())
+    for i in range(3):
+        p[i] += float(d[i])
+    return ctrl.moveL(p, speed, STEP_ACCEL)
+
+
+def _near_edge(pt, shape, margin=EDGE_MARGIN):
+    h, w = shape[:2]
+    return not (margin <= pt[0] < w - margin and margin <= pt[1] < h - margin)
 
 
 def _would_do(e_xy, e_side):
@@ -63,12 +85,12 @@ def _ema(prev, tip):
     return t if prev is None else SMOOTH_ALPHA * t + (1 - SMOOTH_ALPHA) * prev
 
 
-def _status(phase, e_xy, e_side, v=None):
+def _status(phase, e_xy, e_side, step=None):
     xy = f"{np.hypot(*e_xy):.1f}px" if e_xy is not None else "--"
     z = f"{e_side[1]:+.1f}px" if e_side is not None else "--"
     s = f"{phase}   XY err {xy}   Z err {z}"
-    if v is not None:
-        s += f"   v=({v[0]*1e3:.1f}, {v[1]*1e3:.1f}, {v[2]*1e3:.1f}) mm/s"
+    if step is not None:
+        s += f"   last step ({step[0]*1e3:+.3f}, {step[1]*1e3:+.3f}, {step[2]*1e3:+.3f}) mm"
     return s
 
 
@@ -84,44 +106,65 @@ def _composite(panel_xy, panel_yz, status, notice="", height=540):
     return out
 
 
-def calibrate(ctrl, grab_xy, last_tip):
-    """Step 2 (c key): jog +X and +Y (translation only) and watch the bottom cam. The side cam isn't used: it only
-    drives Z, and up/down needs no calibration.
+def calibrate(ctrl, recv, grab_xy, last_tip):
+    """Step 2 (c key): move +X and +Y by CAL_DIST (translation only) and watch the bottom cam. If a move takes the bore
+    out of view, go back and try the opposite direction. Every move returns to the exact start pose. The side cam
+    isn't used: it only drives Z.
     Returns ({"xy_inv": 2x2 m per px} or None on failure, one-line message)."""
     def fail(msg):
         print("  " + msg)
         return None, "Calibration failed: " + msg
 
     def snap():
-        time.sleep(0.08)
+        """Median bore over CAL_FRAMES still frames; None if most frames lose it or see it at the frame edge."""
+        time.sleep(SETTLE_TIME)
         pts = []
         for _ in range(CAL_FRAMES):
-            b = detect_bottom(grab_xy(), last_tip)[0]
-            if b is not None: pts.append(b)
+            f = grab_xy()
+            b = detect_bottom(f, last_tip)[0]
+            if b is not None and cva.last_bore_method != "min" and not _near_edge(b, f.shape):
+                pts.append(b)
             time.sleep(0.04)                      # let the stream deliver a new frame
         return tuple(float(x) for x in np.median(pts, axis=0)) if len(pts) > CAL_FRAMES // 2 else None
 
-    def jog(v):
-        spd = 0.0025                              # 2.5 mm/s -> 0.2 s per 0.5 mm jog
-        t   = CAL_DIST / spd
-        ctrl.speedL([x * spd for x in v], ACCEL, t)
-        time.sleep(t + 0.15)
+    start = list(recv.getActualTCPPose())
+    def go(axis, dist):                           # absolute: start pose shifted along base X or Y
+        p = list(start)
+        p[axis] += dist
+        if not ctrl.moveL(p, STEP_SPEED, STEP_ACCEL):
+            raise RuntimeError("moveL refused (protective stop or not in remote control?)")
+        return recv.getActualTCPPose()[axis] - start[axis]   # what it actually moved
 
-    print(f"Calibrating XY — keep the bore in the bottom view (jogs +X, +Y by {CAL_DIST*1000:g} mm, translation only)...")
+    print(f"Calibrating XY — moves X, Y by {CAL_DIST*1000:g} mm and back (translation only)...")
+    b0 = snap()
+    if b0 is None:
+        return fail("bottom cam can't see the bore - jog it into view first")
     cols = []
-    for axis, name in enumerate("XY"):
-        b0 = snap()
-        unit = [0.0] * 6
-        unit[axis] = 1.0
-        jog(unit)
-        b1 = snap()
-        jog([-u for u in unit])
-        if b0 is None or b1 is None:
-            print(f"  bottom {b0}->{b1}")
-            return fail(f"bottom cam lost the bore on the +{name} jog")
-        d = np.subtract(b1, b0)
-        cols.append(d / CAL_DIST)
-        print(f"  +{name}: bottom ({d[0]:+.1f}, {d[1]:+.1f})px")
+    try:
+        for axis, name in enumerate("XY"):
+            col = None
+            for sign in (1, -1):
+                moved = go(axis, sign * CAL_DIST)
+                b1 = snap()
+                go(axis, 0.0)                     # back to the start pose either way
+                if b1 is not None:
+                    d = np.subtract(b1, b0)
+                    col = d / moved
+                    print(f"  {'+-'[sign < 0]}{name} {abs(moved)*1e3:.3f} mm: bottom ({d[0]:+.1f}, {d[1]:+.1f})px")
+                    break
+                print(f"  {'+-'[sign < 0]}{name}: bore went out of view - moved back" +
+                      (", trying the other way" if sign > 0 else ""))
+            if col is None:
+                return fail(f"bore goes out of view on both +{name} and -{name} - center it more and retry")
+            cols.append(col)
+            back = snap()                         # reference for the next axis, and a check that it came back
+            if back is None:
+                return fail(f"bore not in view after returning from the {name} moves")
+            if np.hypot(*np.subtract(back, b0)) > 5:
+                print(f"  warning: bore came back {np.hypot(*np.subtract(back, b0)):.1f}px from where it started")
+            b0 = back
+    except RuntimeError as e:
+        return fail(str(e))
 
     J_xy = np.column_stack(cols)                  # px per m, 2x2 (robot X, Y)
     if abs(np.linalg.det(J_xy * CAL_DIST)) < 1 or np.linalg.cond(J_xy) > 300:
@@ -188,17 +231,20 @@ def main(arm=1):
     print(f"XY = cam{XY_CAM} (left panel), YZ = cam{YZ_CAM} (right panel) — swap XY_CAM/YZ_CAM if they look wrong")
     print(f"Zoom set on the Pi: XY {XY_ZOOM}x, side {YZ_ZOOM}x (re-applied before calibrating and centering)")
     print("Step 1: z = side cam moves robot Z until the shaft bottom is on its center row (no calibration)")
-    print("Step 2: c = calibrate XY (+X/+Y jogs, bottom cam only)")
+    print(f"Step 2: c = calibrate XY ({CAL_DIST*1000:g} mm X/Y moves, bottom cam only)")
     print("Step 3: SPACE = bottom cam centers X/Y. Translation only, Z untouched.")
-    print("WASD=jog XY  r/f=jog Z  z/SPACE again or any jog = stop  q=quit")
+    print(f"z and SPACE step: move, wait {SETTLE_TIME:g} s, measure on still frames, repeat")
+    print(f"WASD=jog XY  r/f=jog Z ({JOG_STEP*1000:g} mm)  z/SPACE again or any jog = stop  q=quit")
     cv2.namedWindow("servo", cv2.WINDOW_NORMAL)
 
-    JOGS = {ord('w'): [0,1,0,0,0,0], ord('s'): [0,-1,0,0,0,0],
-            ord('a'): [-1,0,0,0,0,0], ord('d'): [1,0,0,0,0,0],
-            ord('r'): [0,0,1,0,0,0], ord('f'): [0,0,-1,0,0,0]}
+    JOGS = {ord('w'): [0,1,0], ord('s'): [0,-1,0],
+            ord('a'): [-1,0,0], ord('d'): [1,0,0],
+            ord('r'): [0,0,1], ord('f'): [0,0,-1]}
 
-    cal, mode, p0, z_best, last_phase = None, None, None, None, None    # mode: None, "Z" (step 1) or "XY" (step 3)
-    last_tip, s_xy, s_yz, bore_method, z_in = None, None, None, None, 0
+    cal, mode, p0 = None, None, None                        # mode: None, "Z" (step 1) or "XY" (step 3)
+    steps, t_meas, samples, misses, last_d = 0, 0.0, [], 0, None
+    z_k, z_prev = None, None   # side-cam px of row error per m of Z (learned on the first z step); last Z measurement
+    last_tip, s_xy, s_yz, bore_method = None, None, None, None
     notice, view = "Click this window. Step 1: press z to align Z", None
     prev_gray, lk_pt, lk_n = None, None, 0
 
@@ -233,32 +279,26 @@ def main(arm=1):
 
         key = cv2.waitKey(1) & 0xFF
         if key == ord("q"): break
-        if key == ord("z"):
-            if mode == "Z":
-                mode, notice = None, "Z align stopped"
-            else:
-                set_zoom()
-                mode, p0, z_best, z_in = "Z", np.array(recv.getActualTCPPose()[:3]), None, 0
-                notice = "Step 1: moving Z until the needle bottom is on the side cam's center line..."
-            print(notice)
-        if key == 32:
-            if mode == "XY":
-                mode, notice = None, "XY centering stopped"
-            elif cal is None:
+        if key in (ord("z"), 32):
+            m = "Z" if key == ord("z") else "XY"
+            if mode == m:
+                mode, notice = None, ("Z align" if m == "Z" else "XY centering") + " stopped"
+            elif m == "XY" and cal is None:
                 notice = "SPACE ignored: XY not calibrated yet - press c first (step 2)"
             else:
                 set_zoom()
-                mode, p0 = "XY", np.array(recv.getActualTCPPose()[:3])
-                notice = "Step 3: centering XY..."
+                mode, p0 = m, np.array(recv.getActualTCPPose()[:3])
+                steps, t_meas, samples, misses, z_prev = 0, time.time() + SETTLE_TIME, [], 0, None
+                notice = ("Step 1: stepping Z until the needle bottom is on the side cam's center line..." if m == "Z"
+                          else "Step 3: stepping XY to the crosshair...")
             print(notice)
         if key == ord("c"):
             mode = None
-            ctrl.speedL([0]*6, ACCEL, STEP_TIME)
             if view is not None:
-                cv2.imshow("servo", _composite(*view, "Calibrating XY... (window freezes ~3 s)"))
+                cv2.imshow("servo", _composite(*view, "Calibrating XY... (window freezes ~10 s)"))
                 cv2.waitKey(1)
             set_zoom()
-            new_cal, notice = calibrate(ctrl, grab_xy, last_tip)
+            new_cal, notice = calibrate(ctrl, recv, grab_xy, last_tip)
             if new_cal is not None:
                 cal = new_cal
             elif cal is not None:
@@ -268,7 +308,9 @@ def main(arm=1):
         if key in JOGS:
             if mode: notice = "Jogged - stopped"
             mode = None
-            ctrl.speedL([j * MAX_SPEED for j in JOGS[key]], ACCEL, STEP_TIME)
+            move_by(ctrl, recv, [j * JOG_STEP for j in JOGS[key]], JOG_SPEED)
+            for _ in range(100):                  # drop key-repeat presses queued during the move
+                if cv2.waitKey(1) == -1: break
             continue
 
         H, W = frame.shape[:2]
@@ -276,62 +318,100 @@ def main(arm=1):
         e_xy   = (CX - s_xy[0], CY - s_xy[1]) if s_xy is not None else None
         e_side = (side.shape[1] // 2 - s_yz[0], side.shape[0] // 2 - s_yz[1]) if s_yz is not None else None
 
-        v, phase = [0.0] * 6, "idle"
-        if mode == "Z":
-            if e_side is None:
-                phase = "Z: side cam can't see the needle"
-            else:
-                ev = abs(e_side[1])
-                z_best = ev if z_best is None else min(z_best, ev)
-                z_in = z_in + 1 if ev < Z_DEAD_BAND else 0
-                if z_in >= Z_SETTLE:              # held on the line with the arm stopped, not just passing through
-                    mode, phase = None, "Z ALIGNED"
-                    notice = (f"Z aligned ({e_side[1]:+.1f}px). Step 2: press c to calibrate XY "
-                              f"(or SPACE if already calibrated)")
-                    print(notice)
-                    print("  TCP pose:", [round(float(p), 5) for p in recv.getActualTCPPose()])
-                elif z_in:
-                    phase = "Z settling"          # inside the band: hold still and check it stays there
-                elif ev > z_best + 30:            # getting further away: the side cam's up/down is the other way
-                    mode, phase = None, "Z STOPPED"
-                    notice = "Z moved the wrong way - set SIDE_FLIPPED = True in servo_to_center.py"
-                    print(notice)
+        # ── Step servo: after each move wait SETTLE_TIME, then use the median of MEASURE_FRAMES raw detections ──
+        d, phase = None, "idle"
+        if mode and time.time() < t_meas:
+            phase = f"{mode}: settling"
+        elif mode:
+            samples.append(tip if mode == "XY" else tip_yz)   # raw, not the EMA: that still holds pre-move frames
+            phase = f"{mode}: measuring"
+            if len(samples) >= MEASURE_FRAMES:
+                good, samples = [s for s in samples if s is not None], []
+                if len(good) <= MEASURE_FRAMES // 2:
+                    misses += 1
+                    phase = f"{mode}: no detection"
+                    if misses >= 5:
+                        mode = None
+                        notice = ("Stopped: side cam can't see the needle" if phase.startswith("Z")
+                                  else "Stopped: bottom cam lost the bore")
+                        print(notice)
                 else:
-                    phase, v = "Z", z_velocity(e_side)
-        elif mode == "XY":
-            if e_xy is None:
-                phase = "XY: no bore detection"
-            elif np.hypot(*e_xy) < DEAD_BAND:
-                phase = "CENTERED"
-            else:
-                phase, v = "XY", xy_velocity(e_xy, cal)
+                    misses = 0
+                    m = np.median(np.array(good, dtype=float), axis=0)
+                    if mode == "XY":
+                        e = (CX - m[0], CY - m[1])
+                        if np.hypot(*e) < DEAD_BAND:
+                            mode, phase = None, "CENTERED"
+                            notice = f"XY centered ({np.hypot(*e):.1f}px) in {steps} steps"
+                            print(notice)
+                            print("  TCP pose at center:", [round(float(p), 5) for p in recv.getActualTCPPose()])
+                        else:
+                            d = xy_step(e, cal)
+                            print(f"  XY step {steps + 1}: err ({e[0]:+.1f}, {e[1]:+.1f})px -> "
+                                  f"move ({d[0]*1e3:+.3f}, {d[1]*1e3:+.3f}) mm")
+                    else:
+                        ez, z = side.shape[0] // 2 - m[1], recv.getActualTCPPose()[2]
+                        if z_prev is not None:            # learn px per m from the move just made
+                            de, dz = ez - z_prev[0], z - z_prev[1]
+                            if abs(dz) > 2e-5 and abs(de) >= 3:
+                                k = de / dz
+                                new = z_k is None or np.sign(k) != np.sign(z_k)
+                                z_k = k if new else 0.5 * (z_k + k)
+                                if new:
+                                    print(f"  side cam: {abs(z_k) / 1000:.0f} px/mm" +
+                                          (", upside down" if z_k < 0 else ""))
+                            elif z_k is None:
+                                mode = None
+                                notice = (f"Stopped: side cam saw no change after a {abs(dz)*1e3:.2f} mm Z move "
+                                          f"- check the side detection, or raise SETTLE_TIME if the stream lags")
+                                print(notice)
+                            if mode and z_prev[2] and abs(ez) > abs(z_prev[0]) + 30:
+                                mode = None
+                                notice = "Stopped: Z moved away from the line - side detection unreliable?"
+                                print(notice)
+                        if not mode:
+                            phase = "Z STOPPED"
+                        elif abs(ez) < Z_DEAD_BAND:
+                            mode, phase = None, "Z ALIGNED"
+                            notice = (f"Z aligned ({ez:+.1f}px) in {steps} steps. Step 2: press c to calibrate XY "
+                                      f"(or SPACE if already calibrated)")
+                            print(notice)
+                            print("  TCP pose:", [round(float(p), 5) for p in recv.getActualTCPPose()])
+                        else:
+                            d = z_step(ez, z_k)
+                            print(f"  Z step {steps + 1}: err {ez:+.1f}px -> move {d[2]*1e3:+.3f} mm" +
+                                  (" (probe)" if z_k is None else ""))
+                            z_prev = (ez, z, z_k is not None)
 
         stip = (int(s_xy[0]), int(s_xy[1])) if s_xy is not None else None
         syz  = (float(s_yz[0]), float(s_yz[1])) if s_yz is not None else None
         err  = float(np.hypot(*e_xy)) if e_xy is not None else float("inf")
-        panel_xy = draw_overlay(frame, stip, CX, CY, err, v[0], v[1], mode is not None, circles, lk_mode,
+        ld   = last_d if last_d is not None else [0.0] * 3
+        panel_xy = draw_overlay(frame, stip, CX, CY, err, ld[0], ld[1], mode is not None, circles, lk_mode,
                                 method=bore_method if tip else None)
         panel_yz = draw_side_overlay(side, syz, side_lines, z_band=Z_DEAD_BAND)
-        status = _status(phase, e_xy, e_side, v)
+        status = _status(phase, e_xy, e_side, last_d)
         view = (panel_xy, panel_yz, status)
         cv2.imshow("servo", _composite(*view, notice))
 
-        if mode:
-            moved = float(np.linalg.norm(np.array(recv.getActualTCPPose()[:3]) - p0))
-            if moved > TRAVEL_LIMIT:
-                mode, v = None, [0.0] * 6
-                notice = f"TCP moved {moved*1e3:.1f} mm since starting (limit {TRAVEL_LIMIT*1e3:.0f} mm) - stopped"
+        if mode and d is not None:
+            target = np.array(recv.getActualTCPPose()[:3]) + d
+            if np.linalg.norm(target - p0) > TRAVEL_LIMIT:
+                mode = None
+                notice = f"Next step would put the TCP over {TRAVEL_LIMIT*1e3:.0f} mm from the start - stopped"
+            elif steps >= MAX_STEPS:
+                mode = None
+                notice = f"Not done after {MAX_STEPS} steps - stopped"
+            elif not move_by(ctrl, recv, d):
+                mode = None
+                notice = "moveL refused (protective stop or not in remote control?) - stopped"
+            else:
+                steps, last_d, t_meas = steps + 1, d, time.time() + SETTLE_TIME
+            if not mode:
                 print(notice)
-        ctrl.speedL(v, ACCEL, STEP_TIME)
-
-        if mode and phase != last_phase:
-            print(_status(phase, e_xy, e_side, v), flush=True)
-            if phase == "CENTERED":
-                print("  TCP pose at center:", [round(float(p), 5) for p in recv.getActualTCPPose()])
-        last_phase = phase if mode else None
 
     stop.set()
-    ctrl.speedL([0]*6, ACCEL)
+    ctrl.stopL()
     cap_xy.release(); cap_yz.release(); cv2.destroyAllWindows()
     print("Stopped.")
 
