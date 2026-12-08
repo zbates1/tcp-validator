@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import cv2, numpy as np, time, threading, os, re
+import cv2, numpy as np, time, threading, os, re, json
 import cv_algorithms as cva
 from cv_algorithms import *
 
@@ -13,25 +13,98 @@ ARM_IPS   = {1: "192.168.0.3", 2: "192.168.0.4", 3: "192.168.0.5"}   # --arm N, 
 ARM_ROLES = {1: "extruder", 2: "light pipe", 3: "pick-and-place"}
 
 DEAD_BAND    = 5       # px — XY done within this radius of the bottom-cam crosshair
-Z_DEAD_BAND  = 1.5     # px — Z done when the shaft bottom is within this many rows of the side-cam center line
+Z_DEAD_BAND  = 1.5     # px — Z done when the shaft bottom is within this many rows of the side-cam crosshair row
 # z and SPACE servo in steps: move, stop, wait SETTLE_TIME, measure on MEASURE_FRAMES still frames, repeat.
 # Frames grabbed while the arm moves are blurred and late; acting on them overshot the needle out of view.
+# Kept small and slow on purpose: a fast controller with big steps commonly took the needle out of view.
 STEP_GAIN    = 0.7     # fraction of the measured distance to center taken per step (<1, so a scale error can't overshoot)
-MAX_STEP     = 0.0005  # m — largest XY servo step
-Z_MAX_STEP   = 0.001   # m — largest Z servo step
-Z_PROBE      = 0.00025 # m — first Z step; measures the side cam's px/mm and which way is up
-SETTLE_TIME  = 0.4     # s after each move before measuring: the needle stops shaking and the stream catches up
-MEASURE_FRAMES = 3     # detections per measurement (median)
+MAX_STEP     = 0.0003  # m — largest XY servo step
+Z_MAX_STEP   = 0.0003  # m — largest Z servo step
+Z_PROBE      = 0.0002  # m — first Z step; measures the side cam's px/mm and which way is up
+SETTLE_TIME  = 1.0     # s after each move before measuring: the needle stops shaking and the stream catches up
+MEASURE_FRAMES = 5     # detections per measurement (median)
 MAX_STEPS    = 30      # per z / SPACE press
 STEP_SPEED   = 0.005   # m/s — moveL speed for servo and calibration moves
 STEP_ACCEL   = 0.05    # m/s² — gentle, so the needle doesn't wobble
 JOG_STEP     = 0.001   # m per WASD / r/f press
 JOG_SPEED    = 0.010   # m/s
-CAL_DIST     = 0.0005  # m per calibration move (0.5 mm); each snapshot is a median of CAL_FRAMES detections
+CAL_DIST     = 0.0002  # m per calibration move (0.2 mm); each snapshot is a median of CAL_FRAMES detections
 CAL_FRAMES   = 5
 EDGE_MARGIN  = 40      # px — during calibration, a bore this close to the frame edge counts as out of view
 TRAVEL_LIMIT = 0.010   # m — z/SPACE stop instead of moving further than this from where they started
+
+# Crosshairs. The cameras' image centers don't see the same point, so t sets them from the needle instead: put it in
+# best focus in both cameras, press t, and its bore (bottom cam) and bottom center (side cam) become the targets.
+CROSSHAIRS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "crosshairs.json")  # none: image centers
+TEACH_FRAMES = 30      # detections per camera when t sets the crosshairs (median; the Pi streams 15 fps)
+TEACH_SPREAD = (6.0, 1.5)  # px — warn when 10% of the bottom / side cam's detections are further than this from their
+                           # median (still moving?). Still needle 12.8.26: 3.3-5.0px (Hough bore) / 0.4-0.7px
+FINE_JOG_STEP = 0.0001 # m per shift+WASD / shift+r/f press, for finding best focus
+FOCUS_HALF = (80, 50)  # px — focus window half size around the bore / the needle bottom
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+def _rezoom(pt, size, z_from, z_to):
+    """Pixel pt seen at Pi zoom z_from -> the same point at z_to. The Pi zooms by cropping the center and resizing."""
+    c = np.asarray(size, dtype=float) / 2
+    return [float(v) for v in c + (np.asarray(pt, dtype=float) - c) * z_to / z_from]
+
+
+def load_crosshairs():
+    """Crosshairs saved by t, moved to the current XY_ZOOM / YZ_ZOOM if those changed since. None if never set."""
+    if not os.path.exists(CROSSHAIRS_FILE):
+        return None
+    with open(CROSSHAIRS_FILE) as f:
+        ch = json.load(f)
+    for cam, zoom in (("xy", XY_ZOOM), ("yz", YZ_ZOOM)):
+        if ch[cam + "_zoom"] != zoom:
+            print(f"Crosshairs: {cam.upper()} was set at {ch[cam + '_zoom']}x zoom, moved to the current {zoom}x")
+            ch[cam] = _rezoom(ch[cam], ch[cam + "_size"], ch[cam + "_zoom"], zoom)
+            ch[cam + "_zoom"] = zoom
+    return ch
+
+
+def set_crosshairs(grab_xy, grab_yz, last_tip, tcp, arm):
+    """Step 0 (t key): the needle is where both cameras see it in best focus. Its bore (bottom cam) and the center of
+    its bottom end (side cam), each the median of TEACH_FRAMES detections, become the crosshairs and are saved to
+    CROSSHAIRS_FILE with the TCP pose; the previous file is kept as *.prev.json.
+    Returns (crosshairs or None on failure, one-line message)."""
+    time.sleep(SETTLE_TIME)
+    bores, bottoms = [], []
+    for _ in range(TEACH_FRAMES):
+        f, s = grab_xy(), grab_yz()
+        b = detect_bottom(f, last_tip)[0]
+        if b is not None and cva.last_bore_method != "min":
+            bores.append(b)
+        n = detect_side(s)[0]
+        if n is not None and cva.last_side_method == "refined":   # the endpoint fallback is a wall corner, not center
+            bottoms.append(n)
+        time.sleep(1 / 15)                        # the Pi streams 15 fps: a new frame each time
+    need = TEACH_FRAMES // 2 + 1
+    if len(bores) < need:
+        return None, f"Crosshairs not set: bottom cam found the bore on only {len(bores)}/{TEACH_FRAMES} frames"
+    if len(bottoms) < need:
+        return None, (f"Crosshairs not set: side cam found the needle's bottom center on only "
+                      f"{len(bottoms)}/{TEACH_FRAMES} frames")
+    xy, yz = np.median(bores, axis=0), np.median(bottoms, axis=0)
+    spread = [float(np.percentile(np.hypot(*(np.asarray(p, float) - m).T), 90)) for p, m in ((bores, xy), (bottoms, yz))]
+    ch = {"xy": [float(v) for v in xy], "yz": [float(v) for v in yz],
+          "xy_zoom": XY_ZOOM, "yz_zoom": YZ_ZOOM,
+          "xy_size": list(f.shape[1::-1]), "yz_size": list(s.shape[1::-1]),
+          "spread_px": [round(v, 2) for v in spread], "arm": arm, "tcp": [float(v) for v in tcp],
+          "set": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if os.path.exists(CROSSHAIRS_FILE):
+        os.replace(CROSSHAIRS_FILE, CROSSHAIRS_FILE.replace(".json", ".prev.json"))
+    with open(CROSSHAIRS_FILE, "w") as fh:
+        json.dump(ch, fh, indent=2)
+    msg = (f"Crosshairs set: bore ({xy[0]:.1f}, {xy[1]:.1f}), needle bottom ({yz[0]:.1f}, {yz[1]:.1f}). "
+           f"Saved to {os.path.basename(CROSSHAIRS_FILE)}")
+    print("  " + msg)
+    print(f"  from {len(bores)} + {len(bottoms)} frames; 90% within {spread[0]:.1f} / {spread[1]:.1f}px of the median")
+    print("  TCP pose:", [round(float(p), 5) for p in tcp])
+    if spread[0] > TEACH_SPREAD[0] or spread[1] > TEACH_SPREAD[1]:
+        msg += f" - WARNING detections spread {spread[0]:.1f} / {spread[1]:.1f}px: still moving? Press t again"
+    return ch, msg
 
 
 def z_step(e_row, z_k):
@@ -92,6 +165,12 @@ def _status(phase, e_xy, e_side, step=None):
     if step is not None:
         s += f"   last step ({step[0]*1e3:+.3f}, {step[1]*1e3:+.3f}, {step[2]*1e3:+.3f}) mm"
     return s
+
+
+def _label(panel, text, y, color):
+    """Outlined text line on a camera panel, so it reads on bright and dark backgrounds."""
+    cv2.putText(panel, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 0, 0), 5)
+    cv2.putText(panel, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.75, color, 2)
 
 
 def _composite(panel_xy, panel_yz, status, notice="", height=540):
@@ -229,24 +308,36 @@ def main(arm=1):
         grab_xy = lambda: strip_crosshair(raw_xy())
         grab_yz = lambda: strip_crosshair(raw_yz())
     print(f"XY = cam{XY_CAM} (left panel), YZ = cam{YZ_CAM} (right panel) — swap XY_CAM/YZ_CAM if they look wrong")
-    print(f"Zoom set on the Pi: XY {XY_ZOOM}x, side {YZ_ZOOM}x (re-applied before calibrating and centering)")
-    print("Step 1: z = side cam moves robot Z until the shaft bottom is on its center row (no calibration)")
+    print(f"Zoom set on the Pi: XY {XY_ZOOM}x, side {YZ_ZOOM}x (re-applied before t, calibrating and centering)")
+    crosshairs = load_crosshairs()
+    if crosshairs:
+        print(f"Crosshairs from {os.path.basename(CROSSHAIRS_FILE)} (set {crosshairs['set']}, arm {crosshairs['arm']}): "
+              f"bore ({crosshairs['xy'][0]:.1f}, {crosshairs['xy'][1]:.1f}), "
+              f"needle bottom ({crosshairs['yz'][0]:.1f}, {crosshairs['yz'][1]:.1f})")
+    else:
+        print("No crosshairs set yet - using the image centers. Do step 0 first.")
+    print(f"Step 0: put the needle in best focus in both cameras (shift+WASD / shift+r/f jog {FINE_JOG_STEP*1000:g} mm,"
+          f" watch 'focus'; b resets its 'best'), then t = set both crosshairs from the bore and the needle bottom")
+    print("Step 1: z = side cam moves robot Z until the shaft bottom is on the crosshair row (no calibration)")
     print(f"Step 2: c = calibrate XY ({CAL_DIST*1000:g} mm X/Y moves, bottom cam only)")
     print("Step 3: SPACE = bottom cam centers X/Y. Translation only, Z untouched.")
     print(f"z and SPACE step: move, wait {SETTLE_TIME:g} s, measure on still frames, repeat")
-    print(f"WASD=jog XY  r/f=jog Z ({JOG_STEP*1000:g} mm)  z/SPACE again or any jog = stop  q=quit")
+    print(f"WASD=jog XY  r/f=jog Z ({JOG_STEP*1000:g} mm, shift: {FINE_JOG_STEP*1000:g} mm)  "
+          f"z/SPACE again or any jog = stop  q=quit")
     cv2.namedWindow("servo", cv2.WINDOW_NORMAL)
 
-    JOGS = {ord('w'): [0,1,0], ord('s'): [0,-1,0],
-            ord('a'): [-1,0,0], ord('d'): [1,0,0],
-            ord('r'): [0,0,1], ord('f'): [0,0,-1]}
+    JOGS = {'w': [0,1,0], 's': [0,-1,0], 'a': [-1,0,0], 'd': [1,0,0], 'r': [0,0,1], 'f': [0,0,-1]}
+    JOGS = {**{ord(k): (v, JOG_STEP) for k, v in JOGS.items()},                  # shift = fine, for focusing
+            **{ord(k.upper()): (v, FINE_JOG_STEP) for k, v in JOGS.items()}}
 
     cal, mode, p0 = None, None, None                        # mode: None, "Z" (step 1) or "XY" (step 3)
     steps, t_meas, samples, misses, last_d = 0, 0.0, [], 0, None
     z_k, z_prev = None, None   # side-cam px of row error per m of Z (learned on the first z step); last Z measurement
     last_tip, s_xy, s_yz, bore_method = None, None, None, None
-    notice, view = "Click this window. Step 1: press z to align Z", None
+    notice, view = ("Click this window. Step 1: press z to align Z" if crosshairs else
+                    "Click this window. Step 0: best focus in both cameras, then press t to set the crosshairs"), None
     prev_gray, lk_pt, lk_n = None, None, 0
+    best_focus = [None, None]                               # highest focus seen per camera since start / b
 
     while True:
         frame, side = grab_xy(), grab_yz()
@@ -289,9 +380,23 @@ def main(arm=1):
                 set_zoom()
                 mode, p0 = m, np.array(recv.getActualTCPPose()[:3])
                 steps, t_meas, samples, misses, z_prev = 0, time.time() + SETTLE_TIME, [], 0, None
-                notice = ("Step 1: stepping Z until the needle bottom is on the side cam's center line..." if m == "Z"
+                notice = ("Step 1: stepping Z until the needle bottom is on the side cam's crosshair row..." if m == "Z"
                           else "Step 3: stepping XY to the crosshair...")
             print(notice)
+        if key == ord("t"):
+            mode = None
+            if view is not None:
+                cv2.imshow("servo", _composite(*view, "Setting crosshairs - keep still..."))
+                cv2.waitKey(1)
+            set_zoom()
+            new_ch, notice = set_crosshairs(grab_xy, grab_yz, last_tip, recv.getActualTCPPose(), arm)
+            if new_ch is not None:
+                crosshairs = new_ch
+            print(notice)
+            for _ in range(100):                  # drop keys pressed while frozen
+                if cv2.waitKey(1) == -1: break
+        if key == ord("b"):
+            best_focus, notice = [None, None], "Focus 'best' reset"
         if key == ord("c"):
             mode = None
             if view is not None:
@@ -308,15 +413,17 @@ def main(arm=1):
         if key in JOGS:
             if mode: notice = "Jogged - stopped"
             mode = None
-            move_by(ctrl, recv, [j * JOG_STEP for j in JOGS[key]], JOG_SPEED)
+            dirn, step = JOGS[key]
+            move_by(ctrl, recv, [j * step for j in dirn], JOG_SPEED)
             for _ in range(100):                  # drop key-repeat presses queued during the move
                 if cv2.waitKey(1) == -1: break
             continue
 
         H, W = frame.shape[:2]
-        CX, CY = W // 2, H // 2
+        CX, CY = crosshairs["xy"] if crosshairs else (W // 2, H // 2)                     # XY servo target
+        SX, SY = crosshairs["yz"] if crosshairs else (side.shape[1] // 2, side.shape[0] // 2)   # SY: Z servo target
         e_xy   = (CX - s_xy[0], CY - s_xy[1]) if s_xy is not None else None
-        e_side = (side.shape[1] // 2 - s_yz[0], side.shape[0] // 2 - s_yz[1]) if s_yz is not None else None
+        e_side = (SX - s_yz[0], SY - s_yz[1]) if s_yz is not None else None
 
         # ── Step servo: after each move wait SETTLE_TIME, then use the median of MEASURE_FRAMES raw detections ──
         d, phase = None, "idle"
@@ -344,13 +451,18 @@ def main(arm=1):
                             mode, phase = None, "CENTERED"
                             notice = f"XY centered ({np.hypot(*e):.1f}px) in {steps} steps"
                             print(notice)
-                            print("  TCP pose at center:", [round(float(p), 5) for p in recv.getActualTCPPose()])
+                            pose = recv.getActualTCPPose()
+                            print("  TCP pose at center:", [round(float(p), 5) for p in pose])
+                            if crosshairs and crosshairs["arm"] == arm:
+                                dp = (np.array(pose[:3]) - crosshairs["tcp"][:3]) * 1e3
+                                print(f"  vs the pose at t ({crosshairs['set']}): "
+                                      f"({dp[0]:+.3f}, {dp[1]:+.3f}, {dp[2]:+.3f}) mm")
                         else:
                             d = xy_step(e, cal)
                             print(f"  XY step {steps + 1}: err ({e[0]:+.1f}, {e[1]:+.1f})px -> "
                                   f"move ({d[0]*1e3:+.3f}, {d[1]*1e3:+.3f}) mm")
                     else:
-                        ez, z = side.shape[0] // 2 - m[1], recv.getActualTCPPose()[2]
+                        ez, z = SY - m[1], recv.getActualTCPPose()[2]
                         if z_prev is not None:            # learn px per m from the move just made
                             de, dz = ez - z_prev[0], z - z_prev[1]
                             if abs(dz) > 2e-5 and abs(de) >= 3:
@@ -387,9 +499,18 @@ def main(arm=1):
         syz  = (float(s_yz[0]), float(s_yz[1])) if s_yz is not None else None
         err  = float(np.hypot(*e_xy)) if e_xy is not None else float("inf")
         ld   = last_d if last_d is not None else [0.0] * 3
-        panel_xy = draw_overlay(frame, stip, CX, CY, err, ld[0], ld[1], mode is not None, circles, lk_mode,
-                                method=bore_method if tip else None)
-        panel_yz = draw_side_overlay(side, syz, side_lines, z_band=Z_DEAD_BAND)
+        panel_xy = draw_overlay(frame, stip, int(round(CX)), int(round(CY)), err, ld[0], ld[1], mode is not None,
+                                circles, lk_mode, method=bore_method if tip else None)
+        panel_yz = draw_side_overlay(side, syz, side_lines, z_band=Z_DEAD_BAND,
+                                     target=(SX, SY) if crosshairs else None)
+        for i, (panel, img, pt, y) in enumerate(((panel_xy, frame, tip, 154), (panel_yz, side, tip_yz, 64))):
+            fs = focus_score(img, pt, FOCUS_HALF[i])                  # raw detection: the EMA lags behind jogs
+            if fs is not None:
+                best_focus[i] = fs if best_focus[i] is None else max(best_focus[i], fs)
+            _label(panel, f"focus {fs:.1f}  (best {best_focus[i]:.1f}, b=reset)" if fs is not None else "focus --",
+                   y, (255, 255, 255) if fs is None or fs < 0.97 * best_focus[i] else (0, 255, 0))
+        if not crosshairs:
+            _label(panel_xy, "crosshair = image center: focus both cameras, press t", 184, (0, 80, 255))
         status = _status(phase, e_xy, e_side, last_d)
         view = (panel_xy, panel_yz, status)
         cv2.imshow("servo", _composite(*view, notice))

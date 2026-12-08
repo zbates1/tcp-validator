@@ -27,6 +27,7 @@ LK_REACQUIRE_EVERY = 0
 
 SIDE_LO, SIDE_HI, SIDE_GAP = 50, 150, 40        # Canny / HoughLinesP (side cam)
 SIDE_MIN_CONTRAST = 8   # gray levels — needle vs background needed to refine the bottom edge
+SIDE_XS_REACH = (30, 60, 120)   # px either side of the fitted line, widened until the needle's cross-section fits
 
 # Hough circle bore fallback (same params as the notebook comparison: 400px crop scaled to 224px).
 # xy_cam_3x labels: 1.8px median with the crop off-center by up to 60px (dark-blob 1.0px); found the bore on all of
@@ -36,6 +37,7 @@ HOUGH_PARAM1, HOUGH_PARAM2, HOUGH_MIN_DIST = 60, 20, 30
 HOUGH_MIN_R, HOUGH_MAX_R = 8, 60       # px in the 224px image
 
 last_bore_method = None   # which detect_bottom stage produced the last result: blob / hough / dino / min
+last_side_method = None   # which detect_side stage produced the last result: refined (bottom center) / endpoint / contour
 # ─────────────────────────────────────────────────────────────────────────────
 
 _clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
@@ -321,9 +323,12 @@ def _needle_bottom(gray, vert, tip, win=40):
     to half, searched from above the endpoint to 2*win below it (endpoints often stop short). 10.19.26 side videos:
     90th pct frame-to-frame jitter 0.1-0.5px in focus vs 1-6px for the raw endpoint, which sat up to 60px too high."""
     pts = np.float32([(x, y) for x1, y1, x2, y2 in vert for x, y in ((x1, y1), (x2, y2))])
-    vx, vy, x0, y0 = cv2.fitLine(pts, cv2.DIST_HUBER, 0, 0.01, 0.01).ravel()
-    if vy < 0:
-        vx, vy = -vx, -vy                                # axis points down the needle
+    _, _, x0, y0 = cv2.fitLine(pts, cv2.DIST_HUBER, 0, 0.01, 0.01).ravel()
+    # Direction = length-weighted mean of the segments' directions, pointing down the needle. A line fitted through
+    # the endpoints slants from one wall to the other when both are found: on the ~42px needle of 12.8.26 its angle
+    # swung 2-9 deg between frames and moved the bottom center 8px sideways (0.9px with this).
+    d = np.float32([(x2 - x1, y2 - y1) if y2 >= y1 else (x1 - x2, y1 - y2) for x1, y1, x2, y2 in vert]).sum(axis=0)
+    vx, vy = d / np.linalg.norm(d)
     nx, ny = vy, -vx
     t_tip = (tip[0] - x0) * vx + (tip[1] - y0) * vy
 
@@ -332,20 +337,35 @@ def _needle_bottom(gray, vert, tip, win=40):
         Y = (y0 + ts[:, None] * vy + offs[None, :] * ny).astype(np.float32)
         return cv2.remap(gray, X, Y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
-    # Cross-section above the tip -> needle center line and half width
-    offs = np.arange(-30, 30.5, 1.0)
-    P = sample(np.arange(t_tip - 40, t_tip - 8, 2.0), offs)
-    dev = np.abs(P - np.median(np.concatenate([P[:, :6], P[:, -6:]], axis=1), axis=1, keepdims=True)).mean(axis=0)
-    floor, peak = np.median(np.r_[dev[:6], dev[-6:]]), dev.max()
-    if peak - floor < SIDE_MIN_CONTRAST:
+    def cross_section(reach, wide):
+        """Needle (offset of its center from the fitted line, half width) from a ±reach cross-section, or None."""
+        offs = np.arange(-reach, reach + 0.5, 1.0)
+        P = sample(np.arange(t_tip - 40, t_tip - 8, 2.0), offs)
+        dev = np.abs(P - np.median(np.concatenate([P[:, :6], P[:, -6:]], axis=1), axis=1, keepdims=True)).mean(axis=0)
+        floor, peak = np.median(np.r_[dev[:6], dev[-6:]]), dev.max()
+        if peak - floor < SIDE_MIN_CONTRAST:
+            return None
+        on = dev > floor + 0.5 * (peak - floor)
+        # wide: the needle is the run at the fitted line (something else may be darker in a wide window) and must not
+        # reach the window ends, which then aren't background
+        l = r = int(np.flatnonzero(on)[np.abs(offs[on]).argmin()]) if wide else int(dev.argmax())
+        while l > 0 and on[l - 1]: l -= 1
+        while r < len(on) - 1 and on[r + 1]: r += 1
+        half_w = (offs[r] - offs[l]) / 2 + 0.5
+        if half_w < 2 or (wide and not 0 < l <= r < len(on) - 1) or (not wide and half_w > 22):
+            return None
+        return (offs[l] + offs[r]) / 2, half_w
+
+    # Cross-section above the tip -> needle center line and half width. ±30px fits the ~20px needles of the 10.x.26
+    # videos. The fitted line often runs along one wall (only that wall's segments were found), so a wider needle -
+    # ~42px backlit on 12.8.26 - leaves a ±30px window inside the needle: widen it until both walls fit.
+    for reach in SIDE_XS_REACH:
+        xs = cross_section(reach, wide=reach > SIDE_XS_REACH[0])
+        if xs is not None:
+            break
+    else:
         return None
-    on = dev > floor + 0.5 * (peak - floor)
-    l = r = int(dev.argmax())
-    while l > 0 and on[l - 1]: l -= 1
-    while r < len(on) - 1 and on[r + 1]: r += 1
-    off, half_w = (offs[l] + offs[r]) / 2, (offs[r] - offs[l]) / 2 + 0.5
-    if not 2 <= half_w <= 22:
-        return None
+    off, half_w = xs
     x0, y0 = x0 + off * nx, y0 + off * ny
 
     # Along the axis: needle core vs the background beside it (abs, so a bright reflection stripe counts as needle)
@@ -375,6 +395,8 @@ def detect_side(frame, tip_at_bottom=True):
     Fallback: contour thresholding — brightest-against-dark blob with high
     aspect ratio; used if Hough lines find nothing.
     """
+    global last_side_method
+    last_side_method = None
     gray  = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
     # ── Hough lines (primary) ──────────────────────────────────────────────
@@ -390,9 +412,12 @@ def detect_side(frame, tip_at_bottom=True):
                    for x, y in [(x1, y1), (x2, y2)]]
             tip = (max(pts, key=lambda p: p[1]) if tip_at_bottom
                    else min(pts, key=lambda p: p[1]))
+            last_side_method = "endpoint"
             if tip_at_bottom:
                 g = cv2.GaussianBlur(gray, (3, 3), 0).astype(np.float32)
-                tip = _needle_bottom(g, vert, tip) or tip
+                bottom = _needle_bottom(g, vert, tip)
+                if bottom is not None:
+                    tip, last_side_method = bottom, "refined"
             return (float(tip[0]), float(tip[1])), vert
 
     # ── Contour fallback ───────────────────────────────────────────────────
@@ -408,7 +433,25 @@ def detect_side(frame, tip_at_bottom=True):
         return None, []
     needle = max(candidates, key=cv2.contourArea)
     idx    = needle[:, :, 1].argmax() if tip_at_bottom else needle[:, :, 1].argmin()
+    last_side_method = "contour"
     return (float(needle[idx][0][0]), float(needle[idx][0][1])), []
+
+
+def focus_score(frame, pt, half):
+    """Sharpness in a +-half px window around pt (higher = sharper): mean squared gradient of its strongest 5% of
+    pixels, so the score doesn't depend on how much plain background the window holds. None if pt is None.
+    12.8.26 live frames, needle still: 0.5% frame-to-frame noise on both cameras."""
+    if pt is None:
+        return None
+    H, W = frame.shape[:2]
+    x, y = int(round(pt[0])), int(round(pt[1]))
+    roi = frame[max(0, y - half):min(H, y + half), max(0, x - half):min(W, x + half)]
+    if roi.shape[0] < 8 or roi.shape[1] < 8:
+        return None
+    g = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    m = (cv2.Sobel(g, cv2.CV_32F, 1, 0) ** 2 + cv2.Sobel(g, cv2.CV_32F, 0, 1) ** 2).ravel()
+    k = max(1, m.size // 20)
+    return float(np.partition(m, -k)[-k:].mean()) / 1000
 
 
 def draw_overlay(frame, tip, cx, cy, err, vx, vy, armed, circles=None,
@@ -446,7 +489,7 @@ def draw_overlay(frame, tip, cx, cy, err, vx, vy, armed, circles=None,
     texts = [
         (det_str,                                          (0, 200, 255)),
         (f"last step dx={vx*1e3:+.3f}  dy={vy*1e3:+.3f} mm", (200, 200, 200)),
-        ("z=align Z  c=cal XY  SPACE=center XY  wasd/rf=jog  q=quit",  (180, 180, 0)),
+        ("t=set crosshairs  z=Z  c=cal  SPACE=XY  wasd/rf=jog (shift: 0.1mm)  q=quit", (180, 180, 0)),
         (">>> MOVING <<<" if armed else "--- PAUSED ---",  (0, 80, 255) if armed else (100, 100, 100)),
     ]
     for i, (txt, col) in enumerate(texts):
@@ -462,16 +505,21 @@ def draw_overlay(frame, tip, cx, cy, err, vx, vy, armed, circles=None,
     return out
 
 
-def draw_side_overlay(frame, tip, side_lines=None, mode=0, z_band=None):
-    """YZ side-view overlay. Only Z is servoed from this view, so the target is the horizontal center line (green);
-    the magenta line runs through the needle's bottom and turns green once it is within z_band px of the target.
+def draw_side_overlay(frame, tip, side_lines=None, mode=0, z_band=None, target=None):
+    """YZ side-view overlay. Only Z is servoed from this view, so the target is a horizontal line (green): the center
+    row, or the row of a crosshair set with t (target = its (x, y); its column is drawn thin, for reference only).
+    The magenta line runs through the needle's bottom and turns green once it is within z_band px of the target.
     mode 0 = bottom line only
     mode 1 = also the detected Hough segments
     """
     out = frame.copy()
     h, w = out.shape[:2]
-    cy = h // 2
-    cv2.line(out, (0, cy), (w, cy), (0, 255, 0), 2)
+    cy = h // 2 if target is None else float(target[1])
+    cv2.line(out, (0, int(round(cy * 16))), (w * 16, int(round(cy * 16))), (0, 255, 0), 2, cv2.LINE_AA, shift=4)
+    if target is not None:
+        cx = int(round(target[0]))
+        cv2.line(out, (cx, 0), (cx, h), (0, 255, 0), 1)
+        cv2.circle(out, (cx, int(round(cy))), 6, (0, 255, 0), 1)
 
     if mode == 1 and side_lines:
         for x1, y1, x2, y2 in side_lines:
@@ -484,7 +532,8 @@ def draw_side_overlay(frame, tip, side_lines=None, mode=0, z_band=None):
         tx, y16 = int(round(tip[0])), int(round(tip[1] * 16))
         cv2.line(out, (0, y16), (w * 16, y16), col, 1, cv2.LINE_AA, shift=4)   # sub-pixel row
         if abs(ev) > 6:
-            cv2.arrowedLine(out, (tx, int(round(tip[1]))), (tx, cy), col, 2, tipLength=min(0.3, 12 / abs(ev)))
+            cv2.arrowedLine(out, (tx, int(round(tip[1]))), (tx, int(round(cy))), col, 2,
+                            tipLength=min(0.3, 12 / abs(ev)))
         cv2.circle(out, (tx, int(round(tip[1]))), 5, col, -1)
         cv2.putText(out, f"Z err {ev:+.1f}px" + ("  ON LINE" if on else ""), (10, 34),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 0) if on else (0, 200, 255), 2)
