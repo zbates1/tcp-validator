@@ -18,6 +18,7 @@ Requires: python3-picamera2  python3-opencv  psutil
 
 import json
 import os
+import socket
 import tempfile
 import time
 import threading
@@ -549,11 +550,12 @@ if __name__ == '__main__':
 
     threading.Thread(target=_stats_loop, daemon=True).start()
 
+    hostname = f"{socket.gethostname().split('.', 1)[0]}.local"
     print(f"\nStream server on port {PORT}")
-    print(f"  Browser : http://raspberrypi.local:{PORT}/")
+    print(f"  Browser : http://{hostname}:{PORT}/")
     for idx in _available:
         label = ["XY camera", "Side camera"][idx] if idx < 2 else f"Camera {idx}"
-        print(f"  {label:<12}: http://raspberrypi.local:{PORT}/cam{idx}.mjpg")
+        print(f"  {label:<12}: http://{hostname}:{PORT}/cam{idx}.mjpg")
     print("Press Ctrl+C to stop.\n")
 
     server = ThreadingHTTPServer(('0.0.0.0', PORT), _Handler)
